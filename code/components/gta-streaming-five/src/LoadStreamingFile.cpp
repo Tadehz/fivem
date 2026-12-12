@@ -14,6 +14,7 @@
 
 #include <algorithm>
 #include <array>
+#include <list>
 
 #include <gameSkeleton.h>
 
@@ -1491,6 +1492,161 @@ private:
 };
 
 static CfxPtxClipRegionsMounter g_ptxClipRegionsMounter;
+
+// Handling objects cache CAIHandlingInfo pointers. Keep the game's profiles alive
+// and exchange their settings with the corresponding resource-owned profiles.
+class CfxVehicleAiHandlingMounter : public CDataFileMountInterface
+{
+	struct CurveArray
+	{
+		void* data;
+		uint16_t count;
+		uint16_t capacity;
+	};
+
+	struct Profile
+	{
+		virtual ~Profile() = default;
+		uint32_t name;
+		float minBrakeDistance;
+		float maxBrakeDistance;
+		float maxSpeedAtBrakeDistance;
+		float absoluteMinSpeed;
+		CurveArray curvePoints;
+
+		void SwapSettings(Profile& other)
+		{
+			std::swap(minBrakeDistance, other.minBrakeDistance);
+			std::swap(maxBrakeDistance, other.maxBrakeDistance);
+			std::swap(maxSpeedAtBrakeDistance, other.maxSpeedAtBrakeDistance);
+			std::swap(absoluteMinSpeed, other.absoluteMinSpeed);
+			std::swap(curvePoints, other.curvePoints);
+		}
+	};
+
+	struct Manager
+	{
+		void* vtable;
+		atArray<Profile*> profiles;
+	};
+
+	static_assert(sizeof(Profile) == 48);
+	static_assert(sizeof(Manager) == 24);
+
+	struct File
+	{
+		std::string path;
+		Manager parsed{};
+		std::vector<Profile*> live;
+
+		~File()
+		{
+			for (auto* profile : parsed.profiles)
+			{
+				delete profile;
+			}
+		}
+	};
+
+	using Parse = bool (*)(void*, const char*, const char*, void*, Manager*, bool, void*);
+	Parse m_parse = nullptr;
+	void** m_parser = nullptr;
+	void** m_definition = nullptr;
+	Manager* m_manager = nullptr;
+	std::list<File> m_files;
+
+	bool BindParser()
+	{
+		// Resolve the arguments at the stock loader's ParseFileIntoStructure call.
+		// Other data files have similar loaders, so check the path operand too.
+		auto matches = hook::pattern("4C 8B 0D ? ? ? ? 48 8B 0D ? ? ? ? 48 8D 05 ? ? ? ? 4C 8D 05 ? ? ? ? 48 8D 15 ? ? ? ? C6 44 24 28 01 48 89 44 24 20 E8");
+		for (size_t i = 0; i < matches.size(); ++i)
+		{
+			auto code = matches.get(i).get<char>(0);
+			if (_stricmp(hook::get_address<const char*>(code + 31), "common:/data/ai/VehicleaiHandlingInfo") == 0)
+			{
+				m_definition = hook::get_address<void**>(code + 3);
+				m_parser = hook::get_address<void**>(code + 10);
+				m_manager = hook::get_address<Manager*>(code + 17);
+				m_parse = reinterpret_cast<Parse>(hook::get_call(code + 45));
+				return true;
+			}
+		}
+		return false;
+	}
+
+public:
+	bool LoadDataFile(CDataFileMgr::DataFile* entry) override
+	{
+		if ((!m_parse && !BindParser()) || !*m_parser || !*m_definition || !m_manager->profiles.GetCount())
+		{
+			trace("Vehicle AI handling loader unavailable for %s.\n", entry->name);
+			return false;
+		}
+
+		if (std::any_of(m_files.begin(), m_files.end(), [&](const File& f) { return f.path == entry->name; }))
+		{
+			return true;
+		}
+
+		std::list<File> pending;
+		auto& file = pending.emplace_back();
+		file.path = entry->name;
+		file.parsed.vtable = m_manager->vtable;
+		if (!m_parse(*m_parser, entry->name, "meta", *m_definition, &file.parsed, true, nullptr))
+		{
+			return false;
+		}
+
+		for (auto* profile : file.parsed.profiles)
+		{
+			auto& stock = m_manager->profiles;
+			auto it = std::find_if(stock.begin(), stock.end(), [&](Profile* p) { return p && profile && p->name == profile->name; });
+			if (it == stock.end() || std::find(file.live.begin(), file.live.end(), *it) != file.live.end())
+			{
+				trace("Unknown or duplicate vehicle AI handling profile in %s.\n", entry->name);
+				return false;
+			}
+			file.live.push_back(*it);
+		}
+
+		for (size_t i = 0; i < file.live.size(); ++i)
+		{
+			file.live[i]->SwapSettings(*file.parsed.profiles[i]);
+		}
+		m_files.splice(m_files.end(), pending);
+		return true;
+	}
+
+	void UnloadDataFile(CDataFileMgr::DataFile* entry) override
+	{
+		auto file = std::find_if(m_files.begin(), m_files.end(), [&](const File& f) { return f.path == entry->name; });
+		if (file == m_files.end())
+		{
+			return;
+		}
+
+		for (size_t i = 0; i < file->live.size(); ++i)
+		{
+			// A later override holds the displaced settings in its parsed record.
+			// Update that backup so it restores the right values when it stops.
+			auto* destination = file->live[i];
+			for (auto later = std::next(file); later != m_files.end(); ++later)
+			{
+				auto match = std::find(later->live.begin(), later->live.end(), destination);
+				if (match != later->live.end())
+				{
+					destination = later->parsed.profiles[std::distance(later->live.begin(), match)];
+					break;
+				}
+			}
+			destination->SwapSettings(*file->parsed.profiles[i]);
+		}
+		m_files.erase(file);
+	}
+};
+
+static CfxVehicleAiHandlingMounter g_vehicleAiHandlingMounter;
 #endif
 
 struct IgnoreCaseLess
@@ -1754,6 +1910,11 @@ static CDataFileMountInterface* LookupDataFileMounter(const std::string& type)
 	if (type == "PTXCLIPREGIONS_FILE")
 	{
 		return &g_ptxClipRegionsMounter;
+	}
+
+	if (boost::iequals(type, "VEHICLEAIHANDLINGINFO_FILE"))
+	{
+		return &g_vehicleAiHandlingMounter;
 	}
 #endif
 
