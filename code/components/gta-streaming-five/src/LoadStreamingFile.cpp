@@ -41,6 +41,9 @@
 
 #ifdef GTA_FIVE
 #include <Local.h>
+#include <VFSManager.h>
+#include <tinyxml2.h>
+#include <cmath>
 #endif
 
 #ifdef GTA_FIVE
@@ -1497,16 +1500,23 @@ static CfxPtxClipRegionsMounter g_ptxClipRegionsMounter;
 // and exchange their settings with the corresponding resource-owned profiles.
 class CfxVehicleAiHandlingMounter : public CDataFileMountInterface
 {
+	struct Point
+	{
+		void* vtable;
+		float angle;
+		float speed;
+	};
+
 	struct CurveArray
 	{
-		void* data;
+		Point** data;
 		uint16_t count;
 		uint16_t capacity;
 	};
 
 	struct Profile
 	{
-		virtual ~Profile() = default;
+		void* vtable;
 		uint32_t name;
 		float minBrakeDistance;
 		float maxBrakeDistance;
@@ -1533,29 +1543,21 @@ class CfxVehicleAiHandlingMounter : public CDataFileMountInterface
 	static_assert(sizeof(Profile) == 48);
 	static_assert(sizeof(Manager) == 24);
 
-	struct File
+	// The stock pool is already full. Own the extra curve storage here and
+	// preserve the identities of the profiles referenced by handling data.
+	struct Change
 	{
 		std::string path;
-		Manager parsed{};
-		std::vector<Profile*> live;
-
-		~File()
-		{
-			for (auto* profile : parsed.profiles)
-			{
-				delete profile;
-			}
-		}
+		Profile* live;
+		Profile settings;
+		std::vector<Point> points;
+		std::vector<Point*> refs;
 	};
 
-	using Parse = bool (*)(void*, const char*, const char*, void*, Manager*, bool, void*);
-	Parse m_parse = nullptr;
-	void** m_parser = nullptr;
-	void** m_definition = nullptr;
+	std::list<Change> m_changes;
 	Manager* m_manager = nullptr;
-	std::list<File> m_files;
 
-	bool BindParser()
+	bool BindManager()
 	{
 		// Resolve the arguments at the stock loader's ParseFileIntoStructure call.
 		// Other data files have similar loaders, so check the path operand too.
@@ -1565,84 +1567,147 @@ class CfxVehicleAiHandlingMounter : public CDataFileMountInterface
 			auto code = matches.get(i).get<char>(0);
 			if (_stricmp(hook::get_address<const char*>(code + 31), "common:/data/ai/VehicleaiHandlingInfo") == 0)
 			{
-				m_definition = hook::get_address<void**>(code + 3);
-				m_parser = hook::get_address<void**>(code + 10);
 				m_manager = hook::get_address<Manager*>(code + 17);
-				m_parse = reinterpret_cast<Parse>(hook::get_call(code + 45));
 				return true;
 			}
 		}
 		return false;
 	}
 
+	static bool ReadValue(const tinyxml2::XMLElement* item, const char* field, float& value)
+	{
+		auto element = item->FirstChildElement(field);
+		return element && element->QueryFloatAttribute("value", &value) == tinyxml2::XML_SUCCESS &&
+			std::isfinite(value) && value >= 0.0f;
+	}
+
+	bool ParseItem(const tinyxml2::XMLElement* item, Change& change)
+	{
+		auto name = item->FirstChildElement("Name");
+		auto curve = item->FirstChildElement("AICurvePoints");
+		if (!name || !name->GetText() || !curve)
+		{
+			return false;
+		}
+
+		auto hash = HashString(name->GetText());
+		auto& stock = m_manager->profiles;
+		auto it = std::find_if(stock.begin(), stock.end(), [hash](Profile* p) { return p && p->name == hash; });
+		if (it == stock.end() || !(*it)->curvePoints.count || !(*it)->curvePoints.data[0])
+		{
+			return false;
+		}
+
+		change.live = *it;
+		auto& settings = change.settings;
+		if (!ReadValue(item, "MinBrakeDistance", settings.minBrakeDistance) ||
+			!ReadValue(item, "MaxBrakeDistance", settings.maxBrakeDistance) ||
+			!ReadValue(item, "MaxSpeedAtBrakeDistance", settings.maxSpeedAtBrakeDistance) ||
+			!ReadValue(item, "AbsoluteMinSpeed", settings.absoluteMinSpeed) ||
+			settings.maxBrakeDistance < settings.minBrakeDistance)
+		{
+			return false;
+		}
+
+		for (auto node = curve->FirstChildElement("Item"); node; node = node->NextSiblingElement("Item"))
+		{
+			Point point{ change.live->curvePoints.data[0]->vtable };
+			if (!ReadValue(node, "Angle", point.angle) || !ReadValue(node, "Speed", point.speed) ||
+				(!change.points.empty() && point.angle <= change.points.back().angle) ||
+				change.points.size() == UINT16_MAX)
+			{
+				return false;
+			}
+			change.points.push_back(point);
+		}
+
+		if (change.points.size() < 2)
+		{
+			return false;
+		}
+
+		for (auto& point : change.points)
+		{
+			change.refs.push_back(&point);
+		}
+		auto count = static_cast<uint16_t>(change.refs.size());
+		settings.curvePoints = { change.refs.data(), count, count };
+		return true;
+	}
+
 public:
 	bool LoadDataFile(CDataFileMgr::DataFile* entry) override
 	{
-		if ((!m_parse && !BindParser()) || !*m_parser || !*m_definition || !m_manager->profiles.GetCount())
+		if ((!m_manager && !BindManager()) || !m_manager->profiles.GetCount())
 		{
 			trace("Vehicle AI handling loader unavailable for %s.\n", entry->name);
 			return false;
 		}
 
-		if (std::any_of(m_files.begin(), m_files.end(), [&](const File& f) { return f.path == entry->name; }))
+		if (std::any_of(m_changes.begin(), m_changes.end(), [&](const Change& c) { return c.path == entry->name; }))
 		{
 			return true;
 		}
 
-		std::list<File> pending;
-		auto& file = pending.emplace_back();
-		file.path = entry->name;
-		file.parsed.vtable = m_manager->vtable;
-		if (!m_parse(*m_parser, entry->name, "meta", *m_definition, &file.parsed, true, nullptr))
+		auto stream = vfs::OpenRead(entry->name);
+		if (!stream.GetRef())
 		{
 			return false;
 		}
 
-		for (auto* profile : file.parsed.profiles)
+		auto bytes = stream->ReadToEnd();
+		tinyxml2::XMLDocument doc;
+		if (doc.Parse(reinterpret_cast<const char*>(bytes.data()), bytes.size()) != tinyxml2::XML_SUCCESS)
 		{
-			auto& stock = m_manager->profiles;
-			auto it = std::find_if(stock.begin(), stock.end(), [&](Profile* p) { return p && profile && p->name == profile->name; });
-			if (it == stock.end() || std::find(file.live.begin(), file.live.end(), *it) != file.live.end())
-			{
-				trace("Unknown or duplicate vehicle AI handling profile in %s.\n", entry->name);
-				return false;
-			}
-			file.live.push_back(*it);
+			return false;
 		}
 
-		for (size_t i = 0; i < file.live.size(); ++i)
+		auto root = doc.FirstChildElement("CAIHandlingInfoMgr");
+		auto profiles = root ? root->FirstChildElement("AIHandlingInfos") : nullptr;
+		if (!profiles || !profiles->FirstChildElement("Item"))
 		{
-			file.live[i]->SwapSettings(*file.parsed.profiles[i]);
+			return false;
 		}
-		m_files.splice(m_files.end(), pending);
+
+		// Commit only after every profile has been validated.
+		std::list<Change> pending;
+		for (auto item = profiles->FirstChildElement("Item"); item; item = item->NextSiblingElement("Item"))
+		{
+			auto& change = pending.emplace_back();
+			change.path = entry->name;
+			if (!ParseItem(item, change) || std::any_of(pending.begin(), std::prev(pending.end()),
+				[&](const Change& other) { return other.live == change.live; }))
+			{
+				trace("Invalid or duplicate vehicle AI handling profile in %s.\n", entry->name);
+				return false;
+			}
+		}
+
+		for (auto& change : pending)
+		{
+			change.live->SwapSettings(change.settings);
+		}
+		m_changes.splice(m_changes.end(), pending);
 		return true;
 	}
 
 	void UnloadDataFile(CDataFileMgr::DataFile* entry) override
 	{
-		auto file = std::find_if(m_files.begin(), m_files.end(), [&](const File& f) { return f.path == entry->name; });
-		if (file == m_files.end())
+		for (auto it = m_changes.begin(); it != m_changes.end();)
 		{
-			return;
-		}
-
-		for (size_t i = 0; i < file->live.size(); ++i)
-		{
-			// A later override holds the displaced settings in its parsed record.
-			// Update that backup so it restores the right values when it stops.
-			auto* destination = file->live[i];
-			for (auto later = std::next(file); later != m_files.end(); ++later)
+			if (it->path != entry->name)
 			{
-				auto match = std::find(later->live.begin(), later->live.end(), destination);
-				if (match != later->live.end())
-				{
-					destination = later->parsed.profiles[std::distance(later->live.begin(), match)];
-					break;
-				}
+				++it;
+				continue;
 			}
-			destination->SwapSettings(*file->parsed.profiles[i]);
+
+			// If another resource still overrides this profile, repair its
+			// backup before releasing the storage that backup points into.
+			auto next = std::find_if(std::next(it), m_changes.end(), [&](const Change& c) { return c.live == it->live; });
+			auto destination = next == m_changes.end() ? it->live : &next->settings;
+			destination->SwapSettings(it->settings);
+			it = m_changes.erase(it);
 		}
-		m_files.erase(file);
 	}
 };
 

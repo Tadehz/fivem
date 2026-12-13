@@ -420,7 +420,8 @@ static InitFunction initFunction([] ()
 		record.scheme = "file";
 
 		skyr::url url{ std::move(record) };
-		url.set_pathname(resourceRoot);
+		// Resource file paths are appended directly to the mounted root.
+		url.set_pathname(resourceRoot + "/");
 		url.set_hash(resourceDir);
 
 		resourceManager->AddResource(url.href())
